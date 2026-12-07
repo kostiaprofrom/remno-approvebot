@@ -4,7 +4,6 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from html import escape
 import aiohttp
 
 logger = logging.getLogger(__name__)
@@ -34,26 +33,22 @@ class RemnawaveClient:
         self.verify_ssl = verify_ssl
         
         self._session: aiohttp.ClientSession | None = None
-        self._lock = asyncio.Lock()  # Защита от Race Condition при создании сессии
+        self._lock = asyncio.Lock()
 
     async def get_session(self) -> aiohttp.ClientSession:
-        """Возвращает существующую сессию или атомарно создает новую."""
         if self._session is None or self._session.closed:
             async with self._lock:
-                # Повторная проверка внутри лока (Double-checked locking pattern)
                 if self._session is None or self._session.closed:
                     timeout = aiohttp.ClientTimeout(total=30)
                     self._session = aiohttp.ClientSession(timeout=timeout)
         return self._session
 
     async def close(self) -> None:
-        """Закрывает HTTP-сессию при завершении работы бота."""
         if self._session and not self._session.closed:
             await self._session.close()
 
     @staticmethod
     def build_username(telegram_id: int, telegram_username: str | None) -> str:
-        """Формирует валидное имя пользователя для панели Remnawave."""
         if telegram_username:
             value = telegram_username.strip().lstrip("@").lower()
             cleaned = [ch if ch.isalnum() or ch in ("_", "-", ".") else "_" for ch in value]
@@ -84,15 +79,33 @@ class RemnawaveClient:
     def _extract_data(payload: Any) -> Any:
         if not isinstance(payload, dict):
             return payload
-        for key in ("response", "data", "result", "user"):
-            if key in payload:
-                return payload[key]
+        if len(payload) == 1:
+            for key in ("response", "data", "result", "user"):
+                if key in payload:
+                    return payload[key]
         return payload
 
     @staticmethod
-    def _extract_user_uuid(user_obj: Any) -> str | None:
+    def _extract_user_id(user_obj: Any) -> int | str | None:
         if isinstance(user_obj, dict):
-            return user_obj.get("uuid") or user_obj.get("id")
+            raw_id = user_obj.get("id")
+            if raw_id is not None:
+                try:
+                    return int(raw_id)
+                except (ValueError, TypeError):
+                    return str(raw_id)
+            # fallback для старых объектов (если вдруг осталось uuid)
+            val = user_obj.get("uuid")
+            if val is not None:
+                return str(val)
+        return None
+
+    @staticmethod
+    def _extract_user_uuid(user_obj: Any) -> str | None:
+        # Теперь это возвращает числовой id как строку
+        if isinstance(user_obj, dict):
+            val = user_obj.get("id") or user_obj.get("uuid")
+            return str(val) if val is not None else None
         return None
 
     @staticmethod
@@ -102,7 +115,7 @@ class RemnawaveClient:
         for key in ("subscription_url", "subscriptionUrl", "subscription", "url"):
             value = user_obj.get(key)
             if value:
-                return value
+                return str(value)
         return None
 
     @staticmethod
@@ -150,6 +163,11 @@ class RemnawaveClient:
                 ssl=self.verify_ssl,
             ) as response:
                 
+                # Новые API возвращают 204/202 без тела
+                if response.status in (204, 202):
+                    logger.debug(f"HTTP Ответ {response.status} (No Content/Accepted)")
+                    return {"_http_status": response.status, "success": True}
+
                 if response.status == 404:
                     logger.debug(f"HTTP Ресурс не найден (404): {url}")
                     return {"_http_status": 404}
@@ -165,7 +183,7 @@ class RemnawaveClient:
                 if response.status >= 400:
                     error_msg = f"HTTP Error {response.status} | URL: {url} | Response: {parsed}"
                     logger.error(error_msg)
-                    raise RemnawaveAPIError(error_msg)  # Используем кастомный класс
+                    raise RemnawaveAPIError(error_msg)
 
                 return parsed
         except aiohttp.ClientError as e:
@@ -192,6 +210,7 @@ class RemnawaveClient:
         squad_name = squad.get("name") if isinstance(squad, dict) else None
         logger.info(f"Дефолтный сквад проверен: {self.default_squad_uuid} | Имя: {squad_name}")
 
+    # GET /api/users/{userId} (старый путь с {uuid} теперь тоже работает, но мы используем числовой id)
     async def get_user_by_uuid(self, user_uuid: str) -> dict[str, Any] | None:
         response = await self._request("GET", f"/api/users/{user_uuid}")
         if isinstance(response, dict) and response.get("_http_status") == 404:
@@ -199,19 +218,26 @@ class RemnawaveClient:
         data = self._extract_data(response)
         return data if isinstance(data, dict) else None
 
+    # Новый способ поиска по Telegram ID через /api/users/stream
     async def get_user_by_telegram_id(self, telegram_id: int) -> dict[str, Any] | None:
-        response = await self._request("GET", f"/api/users/by-telegram-id/{telegram_id}")
+        response = await self._request(
+            "GET",
+            "/api/users/stream",
+            params={"telegramId": telegram_id}
+        )
         if isinstance(response, dict) and response.get("_http_status") == 404:
             return None
 
-        data = self._extract_data(response)
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict):
-                    return item
-            return None
-        return data if isinstance(data, dict) else None
+        # /api/users/stream возвращает { "data": [...], "nextCursor": ... }
+        users = response.get("data") if isinstance(response, dict) else None
+        if users is None:
+            users = self._extract_data(response)
 
+        if isinstance(users, list) and users:
+            return users[0]
+        return None
+
+    # Поиск по username (сохранённый эндпоинт)
     async def get_user_by_username(self, username: str) -> dict[str, Any] | None:
         response = await self._request("GET", f"/api/users/by-username/{username}")
         if isinstance(response, dict) and response.get("_http_status") == 404:
@@ -222,17 +248,10 @@ class RemnawaveClient:
     async def find_user(
         self,
         telegram_id: int,
-        telegram_username: str | None,
+        telegram_username: str | None = None,
         current_user_uuid: str | None = None,
     ) -> dict[str, Any] | None:
-        if current_user_uuid:
-            try:
-                user = await self.get_user_by_uuid(current_user_uuid)
-                if user:
-                    return user
-            except Exception as e:
-                logger.warning(f"Ошибка поиска по UUID {current_user_uuid}: {e}")
-
+        # 1️⃣ Сначала поиск по Telegram ID (новый эндпоинт /stream)
         try:
             user = await self.get_user_by_telegram_id(telegram_id)
             if user:
@@ -240,6 +259,16 @@ class RemnawaveClient:
         except Exception as e:
             logger.warning(f"Ошибка поиска по TG ID {telegram_id}: {e}")
 
+        # 2️⃣ Потом поиск по сохранённому числовому ID (если есть)
+        if current_user_uuid:
+            try:
+                user = await self.get_user_by_uuid(current_user_uuid)
+                if user:
+                    return user
+            except Exception as e:
+                logger.warning(f"Ошибка поиска по ID {current_user_uuid}: {e}")
+
+        # 3️⃣ И в самом конце – fallback по username
         remnawave_username = self.build_username(telegram_id, telegram_username)
         try:
             user = await self.get_user_by_username(remnawave_username)
@@ -250,6 +279,7 @@ class RemnawaveClient:
 
         return None
 
+    # Создание пользователя (теперь не передаём uuid)
     async def create_user(self, telegram_id: int, telegram_username: str | None, days: int) -> dict[str, Any]:
         logger.info(f"Создание пользователя для TG ID: {telegram_id}")
         await self.verify_default_internal_squad()
@@ -264,7 +294,7 @@ class RemnawaveClient:
             "trafficLimitBytes": 0,
             "trafficLimitStrategy": "NO_RESET",
             "telegramId": telegram_id,
-            "description": f"Created by Telegram bot",
+            "description": "Created by Telegram bot",
             "tag": "TELEGRAM_BOT",
             "activeInternalSquads": [self.default_squad_uuid] if self.default_squad_uuid else [],
         }
@@ -275,20 +305,24 @@ class RemnawaveClient:
         if not isinstance(created_user, dict):
             raise RemnawaveException(f"Некорректный формат ответа создания пользователя: {created_user}")
 
-        user_uuid = self._extract_user_uuid(created_user)
+        # В ответе теперь приходит числовой id, сохраняем как строку
+        user_id = self._extract_user_uuid(created_user)  # будет строкой
         return {
             "success": True,
             "action": "created_and_extended",
-            "user_uuid": user_uuid,
+            "user_uuid": user_id,          # для обратной совместимости
             "subscription_url": self._extract_subscription_url(created_user),
             "expires_at": self._dt_to_iso(expire_at),
             "raw": created_user,
         }
 
+    # Обновление через PATCH /api/users (пока работает, но можно заменить на extend)
     async def update_user_expire_at(self, user: dict[str, Any], days: int) -> dict[str, Any]:
-        user_uuid = self._extract_user_uuid(user)
-        if not user_uuid:
-            raise RemnawaveException("У объекта пользователя отсутствует UUID.")
+        user_id = self._extract_user_id(user)
+        username = user.get("username")
+        
+        if user_id is None and not username:
+            raise RemnawaveException("У объекта пользователя отсутствует и ID, и Username.")
 
         current_expire_at = self._extract_expire_at(user)
         now = datetime.now(timezone.utc)
@@ -296,10 +330,16 @@ class RemnawaveClient:
         base_dt = now if (current_expire_at is None or current_expire_at < now) else current_expire_at
         new_expire_at = base_dt + timedelta(days=days)
 
-        payload = {
-            "uuid": user_uuid,
+        payload: dict[str, Any] = {
             "expireAt": self._dt_to_iso(new_expire_at),
         }
+        
+        # Передаём числовой id в теле
+        if user_id is not None:
+            payload["id"] = user_id
+            
+        if username:
+            payload["username"] = username
 
         response = await self._request(method="PATCH", path="/api/users", json_data=payload)
         updated_user = self._extract_data(response)
@@ -314,12 +354,51 @@ class RemnawaveClient:
         return {
             "success": True,
             "action": "extended",
-            "user_uuid": self._extract_user_uuid(updated_user) or user_uuid,
+            "user_uuid": str(self._extract_user_id(updated_user) or user_id or ""),
             "subscription_url": self._extract_subscription_url(updated_user) or self._extract_subscription_url(user),
             "expires_at": self._dt_to_iso(new_expire_at),
             "raw": updated_user,
         }
 
+    # Новый метод с использованием POST /api/users/{userId}/actions/extend (рекомендуется)
+    async def extend_user(self, user_id: int, days: int) -> dict[str, Any]:
+        """
+        Продлевает подписку пользователя через новый эндпоинт.
+        Возвращает обновлённого пользователя или информацию об успехе.
+        """
+        response = await self._request(
+            "POST",
+            f"/api/users/{user_id}/actions/extend",
+            json_data={"days": days}
+        )
+        # Ответ может быть 200 с обновлённым пользователем или 202
+        if isinstance(response, dict):
+            if response.get("_http_status") in (202, 204):
+                # Если нет тела, получаем обновлённого пользователя
+                updated = await self.get_user_by_uuid(str(user_id))
+                if updated:
+                    return {
+                        "success": True,
+                        "action": "extended",
+                        "user_uuid": str(user_id),
+                        "subscription_url": self._extract_subscription_url(updated),
+                        "expires_at": self.extract_expire_at_iso(updated),
+                        "raw": updated,
+                    }
+                return {"success": True, "action": "extended", "user_uuid": str(user_id)}
+            # Иначе извлекаем данные
+            data = self._extract_data(response)
+            return {
+                "success": True,
+                "action": "extended",
+                "user_uuid": str(self._extract_user_id(data) or user_id),
+                "subscription_url": self._extract_subscription_url(data),
+                "expires_at": self.extract_expire_at_iso(data),
+                "raw": data,
+            }
+        return {"success": True, "action": "extended", "user_uuid": str(user_id)}
+
+    # Основной метод для создания или продления
     async def ensure_user_and_extend(
         self,
         telegram_id: int,
@@ -334,4 +413,12 @@ class RemnawaveClient:
         )
         if user is None:
             return await self.create_user(telegram_id=telegram_id, telegram_username=telegram_username, days=days)
+        # Можно использовать новый эндпоинт extend_user
+        user_id = self._extract_user_id(user)
+        if user_id is not None:
+            try:
+                return await self.extend_user(int(user_id), days)
+            except Exception as e:
+                logger.warning(f"Ошибка при использовании extend-эндпоинта, падаем на PATCH: {e}")
+        # Fallback на старый PATCH
         return await self.update_user_expire_at(user=user, days=days)
