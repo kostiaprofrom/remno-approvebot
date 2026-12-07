@@ -266,8 +266,7 @@ async def clear_user_subscription_data(db_path: str, telegram_id: int) -> None:
     async with aiosqlite.connect(db_path) as db:
         await db.execute("""
             UPDATE users
-            SET remnawave_user_uuid = NULL,
-                subscription_url = NULL,
+            SET subscription_url = NULL,
                 subscription_expires_at = NULL
             WHERE telegram_id = ?
         """, (telegram_id,))
