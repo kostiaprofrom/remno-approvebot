@@ -94,7 +94,7 @@ class RemnawaveClient:
                     return int(raw_id)
                 except (ValueError, TypeError):
                     return str(raw_id)
-            # fallback для старых объектов (если вдруг осталось uuid)
+            # fallback для старых объектов
             val = user_obj.get("uuid")
             if val is not None:
                 return str(val)
