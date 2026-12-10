@@ -163,7 +163,7 @@ class RemnawaveClient:
                 ssl=self.verify_ssl,
             ) as response:
                 
-                # Новые API возвращают 204/202 без тела
+                # Новые API
                 if response.status in (204, 202):
                     logger.debug(f"HTTP Ответ {response.status} (No Content/Accepted)")
                     return {"_http_status": response.status, "success": True}
