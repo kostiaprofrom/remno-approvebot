@@ -267,11 +267,7 @@ async def send_image_or_text(
 
 # 6. Синхронизация данных пользователя с панелью Remnawave
 async def sync_user_subscription_with_panel(telegram_id: int) -> dict or None:
-    """
-    Получает актуальные данные о подписке пользователя из панели Remnawave
-    и обновляет локальную базу данных.
-    Возвращает запись пользователя из БД (обновлённую).
-    """
+
     user = await get_user(DB_PATH, telegram_id)
     if not user:
         return None
